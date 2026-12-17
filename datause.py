@@ -4,12 +4,37 @@ import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-from tkinter import Tk, StringVar, Label, Entry, Button, filedialog, messagebox, LEFT, X
-from tkinter.ttk import Progressbar, Frame
+from tkinter import Tk, StringVar, Label, messagebox
+from tkinter.ttk import Progressbar
 
+# ============================================================
+# НАСТРОЙКИ ПОИСКА — МЕНЯЙТЕ ЗНАЧЕНИЯ В ЭТОМ БЛОКЕ
+#
+# Логика:
+#   - из каждой группы должно совпасть хотя бы одно слово;
+#   - значит, ниже программа ищет "2024" И ("отчет" ИЛИ
+#     "отчёт" ИЛИ "report") в названии одного файла.
+#   - расширения перечислены отдельно и тоже легко меняются.
+# ============================================================
+
+PRESET_KEYWORD_GROUPS = [
+    ["отчет", "отчёт", "report"],  # Любой из вариантов названия отчёта
+    ["2024"],                     # Год обязательно должен быть в имени
+]
+
+ALLOWED_EXTENSIONS = {
+    ".xlsx",
+    ".xls",
+    ".csv",
+    ".ods",
+}
+
+# ПАПКИ ПОИСКА И КОПИРОВАНИЯ — при необходимости измените здесь.
+SOURCE_DIR = "C:\\"
+TARGET_DIR = "E:\\"
+
+# Технические настройки программы.
 LOG_FILE = "log.txt"
-DEFAULT_SOURCE_DIR = "C:\\"
-DEFAULT_TARGET_DIR = "E:\\"
 COPY_WORKERS = 3
 UI_POLL_MS = 100
 
@@ -31,8 +56,20 @@ def is_same_or_inside(path, parent):
         return False
 
 
-def find_matching_files(source_dir, keywords, destination_dir, events):
-    """Find files whose names contain every entered keyword."""
+def matches_preset(filename):
+    """Check extension and at least one keyword from every keyword group."""
+    name, extension = os.path.splitext(filename)
+    if extension.casefold() not in ALLOWED_EXTENSIONS:
+        return False
+
+    lowered_name = name.casefold()
+    return all(
+        any(keyword.casefold() in lowered_name for keyword in group)
+        for group in PRESET_KEYWORD_GROUPS
+    )
+
+
+def find_matching_files(source_dir, destination_dir, events):
     matches = []
     scanned = 0
     walk_errors = []
@@ -44,6 +81,7 @@ def find_matching_files(source_dir, keywords, destination_dir, events):
     for current_dir, dirs, filenames in os.walk(
         source_dir, topdown=True, onerror=on_walk_error, followlinks=False
     ):
+        # Не ищем внутри папки назначения, если она расположена в источнике.
         dirs[:] = [
             folder for folder in dirs
             if not is_same_or_inside(os.path.join(current_dir, folder), destination_dir)
@@ -51,8 +89,7 @@ def find_matching_files(source_dir, keywords, destination_dir, events):
 
         for filename in filenames:
             scanned += 1
-            lowered_name = filename.casefold()
-            if all(keyword in lowered_name for keyword in keywords):
+            if matches_preset(filename):
                 matches.append(os.path.join(current_dir, filename))
 
             if scanned % 250 == 0:
@@ -74,103 +111,91 @@ def copy_one_file(source_path, source_root, destination_root):
 class FileCollectorApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Быстрый поиск файлов на флешку")
-        self.root.geometry("600x340")
-        self.root.minsize(520, 300)
+        self.root.title("Поиск отчётов за 2024 год")
+        self.root.geometry("570x250")
+        self.root.minsize(500, 220)
         self.root.attributes("-topmost", True)
 
-        self.source_dir = StringVar(value=DEFAULT_SOURCE_DIR)
-        self.destination_dir = StringVar(value=DEFAULT_TARGET_DIR)
-        self.keyword = StringVar()
-        self.status = StringVar(value="Введите ключевое слово — найденные файлы автоматически скопируются на флешку.")
+        self.status = StringVar(value="Подготовка к поиску…")
         self.progress_text = StringVar(value="Ожидание")
         self.events = queue.Queue()
-        self.running = False
+        self.running = True
 
-        Label(root, text="Что найти? Введите слово или часть названия:", font=("Arial", 11, "bold")).pack(
-            anchor="w", padx=18, pady=(16, 5)
+        Label(
+            root,
+            text="Автоматический поиск и копирование",
+            font=("Arial", 13, "bold")
+        ).pack(anchor="w", padx=18, pady=(18, 8))
+
+        Label(
+            root,
+            text="Ищу таблицы с названием «отчет», «отчёт» или «report» "
+                 "и годом «2024».\nФорматы: .xlsx, .xls, .csv, .ods",
+            justify="left",
+            wraplength=530
+        ).pack(anchor="w", padx=18, pady=(0, 8))
+
+        Label(
+            root,
+            text=f"Откуда: {SOURCE_DIR}\nКуда: {TARGET_DIR}",
+            justify="left"
+        ).pack(anchor="w", padx=18, pady=(0, 8))
+
+        self.progress = Progressbar(
+            root, orient="horizontal", mode="determinate", maximum=100
         )
-        Entry(root, textvariable=self.keyword, font=("Arial", 14)).pack(fill=X, padx=18)
-
-        self._add_folder_picker("Где искать:", self.source_dir, DEFAULT_SOURCE_DIR)
-        self._add_folder_picker("Куда копировать (флешка):", self.destination_dir, DEFAULT_TARGET_DIR)
-
-        self.start_button = Button(
-            root, text="Найти и сразу скопировать", font=("Arial", 12, "bold"),
-            command=self.start, height=2
-        )
-        self.start_button.pack(padx=18, pady=(16, 8), fill=X)
-
-        self.progress = Progressbar(root, orient="horizontal", mode="determinate", maximum=100)
-        self.progress.pack(fill=X, padx=18, pady=(8, 3))
+        self.progress.pack(fill="x", padx=18, pady=(8, 3))
         Label(root, textvariable=self.progress_text).pack(anchor="e", padx=18)
-        Label(root, textvariable=self.status, wraplength=560, justify="left").pack(
-            fill=X, padx=18, pady=8
-        )
+        Label(
+            root, textvariable=self.status, wraplength=530, justify="left"
+        ).pack(fill="x", padx=18, pady=8)
 
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(UI_POLL_MS, self.process_events)
 
-    def _add_folder_picker(self, caption, variable, initial_dir):
-        frame = Frame(self.root)
-        frame.pack(fill=X, padx=18, pady=(9, 0))
-        Label(frame, text=caption).pack(anchor="w")
-        line = Frame(frame)
-        line.pack(fill=X)
-        Entry(line, textvariable=variable).pack(side=LEFT, fill=X, expand=True)
-        Button(
-            line, text="Обзор…",
-            command=lambda: self.choose_folder(variable, initial_dir)
-        ).pack(side=LEFT, padx=(6, 0))
+        # Небольшая задержка нужна, чтобы окно успело появиться до начала поиска.
+        self.root.after(300, self.start_automatically)
 
-    def choose_folder(self, variable, initial_dir):
-        selected = filedialog.askdirectory(
-            initialdir=variable.get().strip() or initial_dir, mustexist=True
-        )
-        if selected:
-            variable.set(selected)
-
-    def start(self):
-        if self.running:
+    def start_automatically(self):
+        if not os.path.isdir(SOURCE_DIR):
+            self.running = False
+            self.status.set("Папка-источник не найдена.")
+            messagebox.showerror(
+                "Папка не найдена",
+                f"Не удалось найти папку для поиска:\n{SOURCE_DIR}\n\n"
+                "Измените SOURCE_DIR в блоке настроек кода."
+            )
             return
 
-        keyword_text = self.keyword.get().strip()
-        if not keyword_text:
-            messagebox.showwarning("Нужно ключевое слово", "Введите слово или часть названия файла.")
+        if not os.path.isdir(TARGET_DIR):
+            self.running = False
+            self.status.set("Флешка не найдена. Подключите её и запустите программу снова.")
+            messagebox.showerror(
+                "Флешка не найдена",
+                f"Не удалось найти папку назначения:\n{TARGET_DIR}\n\n"
+                "Подключите флешку или измените TARGET_DIR в блоке настроек кода."
+            )
             return
 
-        source_dir = self.source_dir.get().strip()
-        destination_dir = self.destination_dir.get().strip()
-        if not os.path.isdir(source_dir):
-            messagebox.showerror("Папка не найдена", "Выберите существующую папку для поиска.")
-            return
-        if not os.path.isdir(destination_dir):
-            messagebox.showerror("Флешка не найдена", "Подключите флешку и выберите папку назначения.")
-            return
-        if os.path.abspath(source_dir).casefold() == os.path.abspath(destination_dir).casefold():
-            messagebox.showerror("Неверные папки", "Папка поиска и папка назначения должны различаться.")
+        if os.path.abspath(SOURCE_DIR).casefold() == os.path.abspath(TARGET_DIR).casefold():
+            self.running = False
+            messagebox.showerror(
+                "Неверные папки",
+                "Папки поиска и назначения должны различаться."
+            )
             return
 
-        # All entered words must occur in the same filename; this avoids broad OR matches.
-        keywords = [
-            word.casefold()
-            for word in keyword_text.replace(",", " ").replace(";", " ").split()
-        ]
-        self.running = True
-        self.start_button.config(state="disabled")
-        self.progress["value"] = 0
-        self.progress_text.set("Поиск…")
-        self.status.set("Ищу файлы. Как только поиск закончится, все совпадения начнут копироваться автоматически.")
+        self.status.set("Поиск запущен. Найденные файлы будут копироваться автоматически…")
         threading.Thread(
             target=self.run_collection,
-            args=(source_dir, destination_dir, keywords),
+            args=(SOURCE_DIR, TARGET_DIR),
             daemon=True
         ).start()
 
-    def run_collection(self, source_dir, destination_dir, keywords):
+    def run_collection(self, source_dir, destination_dir):
         try:
             matches, scanned, walk_errors = find_matching_files(
-                source_dir, keywords, destination_dir, self.events
+                source_dir, destination_dir, self.events
             )
             total = len(matches)
             self.events.put(("found", scanned, total, len(walk_errors)))
@@ -190,14 +215,18 @@ class FileCollectorApp:
                     try:
                         destination_path = future.result()
                         copied += 1
-                        self.events.put(("copy_progress", copied + failed, total, destination_path, None))
+                        self.events.put(
+                            ("copy_progress", copied + failed, total, destination_path, None)
+                        )
                     except Exception as error:
                         failed += 1
                         log(f"Ошибка копирования: {error}")
-                        self.events.put(("copy_progress", copied + failed, total, None, str(error)))
+                        self.events.put(
+                            ("copy_progress", copied + failed, total, None, str(error))
+                        )
 
             log(
-                f"Поиск по {keywords}: проверено {scanned}, найдено {total}, "
+                f"Автопоиск: проверено {scanned}, найдено {total}, "
                 f"скопировано {copied}, ошибок копирования {failed}"
             )
             self.events.put(("done", copied, failed, total, scanned, len(walk_errors)))
@@ -213,14 +242,16 @@ class FileCollectorApp:
 
                 if kind == "scan":
                     _, scanned, found = event
-                    self.status.set(f"Поиск… Проверено файлов: {scanned}. Подходящих найдено: {found}.")
+                    self.status.set(
+                        f"Поиск… Проверено файлов: {scanned}. Подходящих найдено: {found}."
+                    )
                 elif kind == "found":
                     _, scanned, total, errors = event
                     self.progress["value"] = 0
                     self.progress_text.set("0%")
                     if total:
                         self.status.set(
-                            f"Найдено {total} файлов. Начинаю автоматическое копирование… "
+                            f"Найдено {total} файлов. Начинаю копирование… "
                             f"Ошибок чтения папок: {errors}."
                         )
                     else:
@@ -247,15 +278,14 @@ class FileCollectorApp:
                         f"Ошибок чтения папок: {walk_errors}."
                     )
                     self.running = False
-                    self.start_button.config(state="normal")
                     messagebox.showinfo(
-                        "Готово",
+                        "Поиск завершён",
                         f"Найдено файлов: {total}\nСкопировано: {copied}\n"
-                        f"Ошибок копирования: {failed}\nОшибок чтения папок: {walk_errors}"
+                        f"Ошибок копирования: {failed}\n"
+                        f"Ошибок чтения папок: {walk_errors}"
                     )
                 elif kind == "fatal":
                     self.running = False
-                    self.start_button.config(state="normal")
                     self.status.set("Произошла ошибка. Подробности записаны в log.txt.")
                     messagebox.showerror("Ошибка", event[1])
         except queue.Empty:
